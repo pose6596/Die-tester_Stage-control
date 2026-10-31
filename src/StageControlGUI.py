@@ -8,11 +8,13 @@ class StageControlGUI:
     Interactive jog-control panel for the die tester stages.
 
     Gives independent X/Y/Z jog controls (type a distance in microns, click Move) for the
-    input fiber (left / 'l') and output fiber (right / 'r')  stages, and a step-size /
-    direction toggle for the chip ('m') stage -- its only axis is 'X'. The chip can be
-    stepped by the fixed 8 or 254 micron waveguide pitch used elsewhere in the notebook
-    (prep_next_waveguide / advance_chip in src/AutoAlignController.py), or by a custom
-    typed amount.
+    input fiber (left / 'l') and output fiber (right / 'r')  stages, a step-size /
+    direction toggle for the chip ('m') stage -- its only axis is 'X' -- and, if the
+    camera stage is configured (DieTesterStage constructed with com_cam=...), a camera
+    panel with independent Track (along waveguide, 'Y') and Focus ('X') jog controls.
+    The chip can be stepped by the fixed 8 or 254 micron waveguide pitch used elsewhere
+    in the notebook (prep_next_waveguide / advance_chip in src/AutoAlignController.py),
+    or by a custom typed amount.
 
     Usage:
         stage_gui = StageControlGUI(stg)
@@ -44,8 +46,16 @@ class StageControlGUI:
         right_panel = self._build_fiber_panel('r', "Output Fiber - Right ('r')")
         chip_panel = self._build_chip_panel()
 
+        panels = [left_panel, right_panel, chip_panel]
+
+        # Camera panel only if the camera stage is actually configured
+        # (DieTesterStage constructed with com_cam=...); otherwise querying
+        # it would just raise, so skip it rather than show a broken panel.
+        if getattr(self.stg, 'dev5', None) is not None:
+            panels.append(self._build_camera_panel())
+
         layout = widgets.VBox([
-            widgets.HBox([left_panel, right_panel, chip_panel]),
+            widgets.HBox(panels),
             self.status_label,
         ])
         display(layout)
@@ -132,6 +142,51 @@ class StageControlGUI:
             pos_label,
         ], layout=widgets.Layout(border='1px solid gray', padding='6px', margin='4px', width='260px'))
 
+    def _build_camera_panel(self):
+        """
+        Camera stage ('c') jog panel: Track moves the camera along the waveguide
+        propagation direction (device Y axis), Focus moves it towards/away from
+        the sample (device X axis). Only shown if the camera stage is configured.
+        """
+        rows = [widgets.HTML("<b>Camera ('c')</b>")]
+
+        # (device axis, display label) -- Y drives the track (along waveguide)
+        # motor, X drives the focus motor, per the physical wiring on this unit.
+        camera_axes = [
+            ('Y', 'Track (along wvg)'),
+            ('X', 'Focus'),
+        ]
+
+        for axis, label in camera_axes:
+            entry = widgets.Text(
+                value="0", description=f"{label}:",
+                layout=widgets.Layout(width='200px'),
+                style={'description_width': '120px'},
+            )
+            button = widgets.Button(
+                description="Move", button_style='primary',
+                layout=widgets.Layout(width='70px'),
+            )
+            button.on_click(
+                lambda b, ax=axis, lbl=label, e=entry: self._on_camera_move(ax, lbl, e)
+            )
+            self._all_move_buttons.append(button)
+            rows.append(widgets.HBox([entry, button]))
+
+        pos_label = widgets.Label(value="pos: (not read yet)")
+        refresh_button = widgets.Button(
+            description="Refresh position", layout=widgets.Layout(width='200px'),
+        )
+        refresh_button.on_click(lambda b, pl=pos_label: self._on_refresh_position('c', pl))
+        self._all_move_buttons.append(refresh_button)
+        rows.append(widgets.HBox([refresh_button]))
+        rows.append(pos_label)
+
+        return widgets.VBox(
+            rows,
+            layout=widgets.Layout(border='1px solid gray', padding='6px', margin='4px', width='280px'),
+        )
+
     # ------------------------------------------------------------------
     # Move execution (threaded + serialized so the GUI never overlaps two stage commands)
     # ------------------------------------------------------------------
@@ -198,6 +253,18 @@ class StageControlGUI:
             pos_label.value = f"pos: {pos}"
 
         self._run_move(f"chip 'm' by {distance:+g} um", fn)
+
+    def _on_camera_move(self, axis, label, entry):
+        try:
+            distance = float(entry.value)
+        except ValueError:
+            self.status_label.value = f"Invalid number for camera {label}: '{entry.value}'"
+            return
+
+        def fn():
+            self.stg.move_relative('c', axis, distance, wait=True)
+
+        self._run_move(f"camera {label.lower()} by {distance:+g} um", fn)
 
     def _on_refresh_position(self, stage, pos_label):
         def fn():

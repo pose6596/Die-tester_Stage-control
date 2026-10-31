@@ -47,7 +47,7 @@ class USB6363:
     def add_analogOutput(self, channel):
         try:
             self.ao_task = nidaqmx.Task()
-            self.ao_task.ai_channels.add_ai_voltage_chan(self.device_name + "/" + channel)
+            self.ao_task.ao_channels.add_ao_voltage_chan(self.device_name + "/" + channel)
         except Exception as e:
             print(f"Error Adding an Analog Output Channel: {e}")
             raise   
