@@ -285,6 +285,12 @@ class WaveguideAlignmentController:
     Z_NARROW_BACK_UM = 2
     Z_BROAD_BACK_UM = 5
 
+    # Retract both fibers by this much (away from the sample) after a waveguide
+    # is successfully aligned, before advancing the chip to the next one -- see
+    # run_all_waveguides(). Keeps the fiber from sitting right at its aligned
+    # (closest) Z position during the lateral chip move to the next waveguide.
+    Z_RETRACT_AFTER_ALIGNMENT_UM = 0.5
+
     def raster_scan(self, stage, scan_range):
         """
         Perform an XY raster (linear spiral) scan on 'l' or 'r' and return the
@@ -847,7 +853,8 @@ class WaveguideAlignmentController:
             # Z-scan run twice per fiber, matching the original loop.
             for _ in range(2):
                 z_trans = self.z_scan(stage, self.Z_BROAD_BACK_UM)
-                self.stg.move_relative(stage, 'Z', z_trans)
+                if z_trans > -2:
+                    self.stg.move_relative(stage, 'Z', z_trans)
                 if stage == 'l':
                     z_trans_l = z_trans
                 else:
@@ -878,7 +885,7 @@ class WaveguideAlignmentController:
                             z_trans_l=2, z_trans_r=2, threshold=0.02,
                             measure_transfer_function=True,
                             tsl770=None, daq_factory=None, folder_path=None,
-                            wavelength=1560e-9):
+                            wavelength=1560e-9, stop_check=None):
         """
         Step through every waveguide from first_device_no to last_device_no (inclusive):
         auto-align (align_waveguide), append insertion loss to file_path (CSV), optionally
@@ -890,6 +897,13 @@ class WaveguideAlignmentController:
             daq_factory: zero-arg callable returning a fresh DAQ object (e.g. `USB6363`),
                          used once per successfully-aligned waveguide.
             wavelength: laser wavelength (m) to return to after each transfer-function sweep.
+            stop_check: optional zero-arg callable. Checked at the start of every
+                        iteration (before that waveguide's alignment begins) -- if it
+                        returns True, the loop stops cleanly after whatever waveguide
+                        is already in progress has fully finished (alignment, CSV row,
+                        transfer function, retraction), rather than aborting mid-
+                        alignment. Lets a caller (e.g. a GUI "Stop" button) request a
+                        graceful stop without raising an exception.
         """
         if measure_transfer_function and (tsl770 is None or daq_factory is None or folder_path is None):
             raise ValueError("tsl770, daq_factory, and folder_path are required when "
@@ -899,6 +913,10 @@ class WaveguideAlignmentController:
             writer = csv.writer(f)
 
             for device_no in range(first_device_no, last_device_no + 1):
+                if stop_check is not None and stop_check():
+                    print(f"Stop requested -- halting before device {device_no}.")
+                    break
+
                 result = self.align_waveguide(device_no, z_trans_l, z_trans_r, threshold=threshold)
                 device_no = result['device_no']
                 il = result['il']
@@ -925,6 +943,14 @@ class WaveguideAlignmentController:
                     daq.close()
                     tsl770.wavelength(wavelength)
                     time.sleep(0.5)
+
+                # Retract both fibers slightly before the lateral chip move to the
+                # next waveguide -- done AFTER the transfer-function measurement
+                # (which needs the fiber still at its aligned, peak-coupling
+                # position) and BEFORE advance_chip() (so the fiber isn't sitting
+                # at its closest Z position while the chip moves laterally under it).
+                self.stg.move_relative('l', 'Z', -self.Z_RETRACT_AFTER_ALIGNMENT_UM, wait=True)
+                self.stg.move_relative('r', 'Z', -self.Z_RETRACT_AFTER_ALIGNMENT_UM, wait=True)
 
                 self.advance_chip(device_no)
 
