@@ -1,3 +1,4 @@
+import os
 import time
 import csv
 import numpy as np
@@ -9,6 +10,93 @@ from nidaqmx.constants import Edge
 
 from src.NIDAQPowermeter import PowermeterSystem
 from src.FirstLightController import FirstLightController
+
+
+class ChipLayout:
+    """
+    Waveguide positions on a die, used for every chip-stage ('m' X) move between devices.
+
+    Devices are numbered 1..N from the bottom of the die up. They come in identical
+    "sets" repeating every `pitch_um`; `offsets_um` gives each waveguide's position
+    within its set, measured from the set's lowest waveguide. So:
+
+        set index s = (n - 1) // len(offsets_um)
+        index in set k = (n - 1) % len(offsets_um)
+        position(n) = s * pitch_um + offsets_um[k]      (um, from device 1)
+
+    Moving to a HIGHER device number is a NEGATIVE stage move (sign convention of
+    this setup), so the move from device a to device b is -(position(b) - position(a)).
+    """
+
+    def __init__(self, name, pitch_um, offsets_um, num_devices,
+                 set_names=None, position_names=None, broad_raster_half_um=4):
+        self.name = name
+        self.pitch_um = float(pitch_um)
+        self.offsets_um = tuple(float(o) for o in offsets_um)
+        self.num_devices = int(num_devices)
+        self.set_names = list(set_names) if set_names else None
+        self.position_names = list(position_names) if position_names else None
+        # Suggested broad-raster half-width (+/- um) for this layout's alignment.
+        self.broad_raster_half_um = broad_raster_half_um
+
+    @property
+    def per_set(self):
+        return len(self.offsets_um)
+
+    def position(self, device_no):
+        """Position (um) of device_no relative to device 1, increasing up the die."""
+        s, k = divmod(int(device_no) - 1, self.per_set)
+        return s * self.pitch_um + self.offsets_um[k]
+
+    def move_distance(self, current_no, target_no):
+        """Signed 'm' X move (um) to go from current_no to target_no."""
+        return -(self.position(target_no) - self.position(current_no))
+
+    def step_distances(self):
+        """The distinct |step| sizes between consecutive devices, plus the set pitch."""
+        steps = {abs(self.move_distance(n, n + 1)) for n in range(1, self.per_set + 1)}
+        steps.add(self.pitch_um)
+        return sorted(steps)
+
+    def describe(self, device_no):
+        """Human-readable location, e.g. 'P01, waveguide 3/6 (optimized)'."""
+        s, k = divmod(int(device_no) - 1, self.per_set)
+        set_name = (self.set_names[s] if self.set_names and s < len(self.set_names)
+                    else f"set {s + 1}")
+        text = f"{set_name}, waveguide {k + 1}/{self.per_set}"
+        if self.position_names:
+            text += f" ({self.position_names[k]})"
+        return text
+
+
+CHIP_LAYOUTS = {
+    # 35 sets at 254 um pitch: 2 diagnostic (T01, T02) at the bottom, then 33 poled
+    # (P01..P33). Each set = 3 pairs (bottom overpoled/electrode, middle optimized
+    # 50% duty, top underpoled); 5 um within a pair, 7 um between pairs (2->3, 4->5;
+    # measured on chip -- the design note said 10 um).
+    # Device 1 = lowest waveguide of T01, device 210 = top waveguide of P33.
+    'SCG TFLN 2026 (35 sets x 6, 210 devices)': ChipLayout(
+        name='SCG TFLN 2026 (35 sets x 6, 210 devices)',
+        pitch_um=254,
+        offsets_um=(0, 5, 12, 17, 24, 29),
+        num_devices=210,
+        set_names=['T01', 'T02'] + [f'P{i:02d}' for i in range(1, 34)],
+        position_names=['overpoled', 'overpoled', 'optimized', 'optimized',
+                        'underpoled', 'underpoled'],
+        broad_raster_half_um=4,
+    ),
+    # Previous chips: pairs 8 um apart, pairs at 254 um pitch (the original hard-coded
+    # 8 / 254-8 stepping). broad_raster_half_um=10 reproduces the original broad
+    # raster (raster_scan(stage, 20) == +/-10 um).
+    'Previous chip (8 um pairs, 66 devices)': ChipLayout(
+        name='Previous chip (8 um pairs, 66 devices)',
+        pitch_um=254,
+        offsets_um=(0, 8),
+        num_devices=66,
+        broad_raster_half_um=10,
+    ),
+}
+DEFAULT_CHIP_LAYOUT = 'SCG TFLN 2026 (35 sets x 6, 210 devices)'
 
 
 class WaveguideAlignmentController:
@@ -38,7 +126,8 @@ class WaveguideAlignmentController:
     # CSV header used for the saved transfer-function data files.
     header = r'Tapvolt770(V),SHGvoltage(V),Trigger volt(V), Wavelength(um)'
 
-    def __init__(self, stg, switch, device_name='Dev1', sample_rate=5e3, inp_pow=None):
+    def __init__(self, stg, switch, device_name='Dev1', sample_rate=5e3, inp_pow=None,
+                 layout=None):
         """
         stg: DieTesterStage instance.
         switch: pyvisa optical-switch resource (already opened/connected).
@@ -46,12 +135,19 @@ class WaveguideAlignmentController:
         sample_rate: sample rate (Hz) used for the powermeter tasks.
         inp_pow: input power (mW) after the lensed fiber, used for insertion-loss calc.
                  Can also be set later via `aligner.inp_pow = ...`.
+        layout: ChipLayout (or a key of CHIP_LAYOUTS) used for every chip-stage move
+                between devices. Default: CHIP_LAYOUTS[DEFAULT_CHIP_LAYOUT] (the
+                SCG TFLN 2026 210-device layout). Can be changed later via
+                `aligner.layout = CHIP_LAYOUTS[...]`.
         """
         self.stg = stg
         self.switch = switch
         self.device_name = device_name
         self.sample_rate = sample_rate
         self.inp_pow = inp_pow
+        if layout is None:
+            layout = DEFAULT_CHIP_LAYOUT
+        self.layout = CHIP_LAYOUTS[layout] if isinstance(layout, str) else layout
 
         # Populated by set_channel(); the powermeter task has to be rebuilt whenever
         # the analog input channel changes (matches the original notebook behavior).
@@ -109,8 +205,15 @@ class WaveguideAlignmentController:
         y = xy[:, 1]
         return a * np.exp(-((x - x0) ** 2 / sigxsq + (y - y0) ** 2 / sigysq))
 
-    def raster_fit(self, datapoints):
-        """Fit a 2D gaussian to a raster scan's datapoints and return (x0, y0) of the peak."""
+    def raster_fit(self, datapoints, raise_on_reject=False):
+        """
+        Fit a 2D gaussian to a raster scan's datapoints and return (x0, y0) of the peak.
+
+        If the fitted centre is unreasonable (|x0| > 3.5 or |y0| > 7 um) or not finite
+        (NaN/inf), it returns (0, 0) -- i.e. "don't move" -- by default. With
+        raise_on_reject=True it raises RuntimeError instead, so align_waveguide can
+        treat it as a failed fit and move on to the next waveguide.
+        """
         xy_points = datapoints[:, 0:2]
         P_points = datapoints[:, 2]
 
@@ -125,7 +228,12 @@ class WaveguideAlignmentController:
         x0 = fitparams[1]
         y0 = fitparams[3]
 
-        if np.abs(x0) > 3.5 or np.abs(y0) > 7:  # safety check in case the fit is unreasonable
+        # Safety check in case the fit is unreasonable (also catches NaN/inf, which
+        # would otherwise slip past the comparisons and crash the stage move).
+        if not (np.isfinite(x0) and np.isfinite(y0)) or np.abs(x0) > 3.5 or np.abs(y0) > 7:
+            if raise_on_reject:
+                raise RuntimeError(f"fit centre ({x0:.3f}, {y0:.3f}) um outside sanity "
+                                   f"limits (|x| <= 3.5, |y| <= 7 um)")
             x0 = y0 = 0
 
         print(f"Moved to {[x0, y0]}")
@@ -273,10 +381,13 @@ class WaveguideAlignmentController:
     # ------------------------------------------------------------------
     # Scans
     # ------------------------------------------------------------------
-    # Named raster-scan range presets (XY half-width, microns). generate_linear_spiral's
-    # step count scales 2:1 with range, matching the original narrow/broad presets
+    # Named raster-scan range presets (XY FULL width, microns -- the spiral covers
+    # +/- half of this; e.g. 20 -> +/-10 um). generate_linear_spiral's step count
+    # scales 2:1 with range, matching the original narrow/broad presets
     # (5um -> 10 steps, 20um -> 40 steps).
     RASTER_NARROW_UM = 5
+    # Exceptions from raster_fit treated as "fit failed" by align_waveguide.
+    RASTER_FIT_ERRORS = (RuntimeError, ValueError, TypeError)
     RASTER_BROAD_UM = 20
     RASTER_EXTRA_BROAD_UM = 40
 
@@ -296,8 +407,10 @@ class WaveguideAlignmentController:
         Perform an XY raster (linear spiral) scan on 'l' or 'r' and return the
         (X, Y, power) datapoints.
 
-            scan_range: half-width of the scan in microns, e.g. RASTER_NARROW_UM (5),
-                RASTER_BROAD_UM (20), RASTER_EXTRA_BROAD_UM (40), or any custom value.
+            scan_range: FULL width of the scan in microns -- the linear spiral covers
+                +/- scan_range/2 around the start point in X and Y (verified from
+                generate_linear_spiral: 20 -> +/-10 um, 10 -> +/-5 um, 5 -> +/-2.5 um).
+                E.g. RASTER_NARROW_UM (5), RASTER_BROAD_UM (20), RASTER_EXTRA_BROAD_UM (40).
                 Number of steps scales as 2 * scan_range (matches the original presets).
         """
         line_numbers = [0, 1, 2]  # motion i/o for left XY, right XY, all Z
@@ -711,32 +824,40 @@ class WaveguideAlignmentController:
     # ------------------------------------------------------------------
     # Chip stepping
     # ------------------------------------------------------------------
-    def prep_next_waveguide(self, device_no):
+    def prep_next_waveguide(self, device_no, advance=True):
         """
         Advance the chip stage to the next waveguide position without performing an
         alignment (used when the current waveguide didn't have enough signal to align to).
         Returns (device_no, il) with il = -100 as a sentinel "no signal" insertion loss.
+        The chip is NOT moved if advance=False (e.g. the last device of a run) or if
+        device_no is already the last device of the chip layout.
         """
         il = -100
-        self.stg.set_speed('m', 9)
-        if device_no % 2 == 0:
-            self.stg.move_relative('m', 'X', -(254 - 8), wait=True)
-        else:
-            self.stg.move_relative('m', 'X', -8, wait=True)
+        if advance and device_no < self.layout.num_devices:
+            self.advance_chip(device_no)
         return device_no, il
 
     def advance_chip(self, device_no):
-        """Move the chip stage to the next waveguide (successful-alignment path)."""
+        """
+        Move the chip stage from device_no to device_no + 1, using self.layout.
+        SCG TFLN 2026 layout: -5, -7, -5, -7, -5 um within a set, then -225 um
+        to the first waveguide of the next set (6 steps = one 254 um pitch).
+        """
         self.stg.set_speed('m', 9)
-        if device_no % 2 == 0:
-            self.stg.move_relative('m', 'X', -(254 - 8), wait=True)
-        else:
-            self.stg.move_relative('m', 'X', -8, wait=True)
+        self.stg.move_relative('m', 'X', self.layout.move_distance(device_no, device_no + 1),
+                               wait=True)
+
+    def move_to_device(self, current_no, target_no):
+        """Move the chip stage from device current_no to target_no; returns the distance."""
+        distance = self.layout.move_distance(current_no, target_no)
+        self.stg.set_speed('m', 9)
+        self.stg.move_relative('m', 'X', distance, wait=True)
+        return distance
 
     # ------------------------------------------------------------------
     # Transfer function measurement
     # ------------------------------------------------------------------
-    def measure_transfer_function(self, tsl770, daq, folder_path, device_no):
+    def measure_transfer_function(self, tsl770, daq, folder_path, device_no, file_suffix=''):
         """
         Sweep the tunable laser (TSL770) and record the transfer function on the DAQ,
         saving a plot (device_no_<n>.png) and raw data (device_no_<n>.csv) to folder_path.
@@ -744,6 +865,11 @@ class WaveguideAlignmentController:
         tsl770: connected SantecTunableLaser.TSL instance.
         daq: a USB6363-like object with an `ai_task` (nidaqmx.Task) already configured
              with the desired analog input channels, plus configure_sampling/start/read/stop.
+        file_suffix: appended to the saved file names, e.g. '_gain3e3' ->
+             device_no_<n>_gain3e3.png/.csv. Default '' keeps the original names.
+
+        Returns the peak voltage on the NewFocus 2051 detector channel (ai4, the
+        'SHGvoltage' column -- index TF_DETECTOR_INDEX), used for the saturation check.
         """
         start_wavelength = 1500e-9
         stop_wavelength = 1620e-9
@@ -795,18 +921,151 @@ class WaveguideAlignmentController:
         plt.plot(steps_770, np.array(data[0][1]))
         plt.xlabel(r'Wavelength ($\mu$m)')
         plt.ylabel('PD output voltage (V)')
-        plt.savefig(folder_name + str(device_no) + '.png')
+        plt.savefig(folder_name + str(device_no) + file_suffix + '.png')
 
         dataT = np.reshape(data, (3, len(steps_770))).T
         data_new = np.column_stack((dataT, steps_770))
-        np.savetxt(folder_name + str(device_no) + '.csv', data_new, delimiter=',', header=self.header)
+        np.savetxt(folder_name + str(device_no) + file_suffix + '.csv', data_new, delimiter=',', header=self.header)
+
+        return float(np.max(np.array(data[0][self.TF_DETECTOR_INDEX])))
+
+    # ------------------------------------------------------------------
+    # Transfer-function detector gain check (NewFocus 2051 on ai4)
+    # ------------------------------------------------------------------
+    # The TF DAQ task reads "Dev2/ai5, Dev2/ai4, Dev2/ai0"; the NewFocus 2051 is on
+    # ai4, i.e. index 1 of that list (the 'SHGvoltage' CSV column).
+    TF_DAQ_CHANNELS = "Dev2/ai5, Dev2/ai4, Dev2/ai0"
+    TF_DETECTOR_INDEX = 1
+    # The 2051 saturates at 5 V on every gain setting. A saturated read through the
+    # DAQ usually tops out slightly below 5.000 V, so treat >= this as saturated.
+    TF_SATURATION_V = 4.95
+    # Gain settings to step down through when saturated, normal (highest) gain first.
+    TF_GAIN_LADDER = (3e4, 3e3, 3e2, 3e1, 3)
+
+    @staticmethod
+    def gain_label(gain):
+        """Compact gain label for file names/messages: 3e4 -> '3e4', 3e3 -> '3e3', 3 -> '3e0'."""
+        mantissa, exponent = f"{gain:.0e}".split('e')
+        return f"{mantissa}e{int(exponent)}"
+
+    def _measure_tf_once(self, tsl770, daq_factory, folder_path, device_no, file_suffix=''):
+        """One transfer-function sweep on a fresh DAQ task; returns the ai4 peak voltage."""
+        daq = daq_factory()
+        daq.ai_task = nidaqmx.Task()
+        try:
+            daq.ai_task.ai_channels.add_ai_voltage_chan(self.TF_DAQ_CHANNELS)
+            return self.measure_transfer_function(tsl770, daq, folder_path, device_no,
+                                                  file_suffix=file_suffix)
+        finally:
+            # USB6363.close() never closes ai_task (see NIDAQ.py), so close the task
+            # explicitly -- otherwise each sweep (now possibly several per device)
+            # would leak one NI-DAQmx task.
+            try:
+                daq.ai_task.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _append_gain_log(folder_path, row):
+        """Append one row to <folder_path>/gain_log.csv (header written on first use)."""
+        path = os.path.join(folder_path, 'gain_log.csv')
+        is_new = not os.path.exists(path)
+        with open(path, mode='a', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            if is_new:
+                writer.writerow(['Device no', 'Gain', 'Peak ai4 (V)', 'Saturated', 'File', 'Note'])
+            writer.writerow(row)
+
+    def measure_transfer_function_with_gain_check(self, tsl770, daq_factory, folder_path, device_no,
+                                                  gain_prompt=None, gain_ladder=None,
+                                                  saturation_v=None):
+        """
+        Measure the transfer function at the normal (highest) gain; if the NewFocus 2051
+        output on ai4 saturates, step down the gain ladder and remeasure until it no
+        longer saturates (or the ladder runs out / the user skips), then ask the user to
+        restore the normal gain. Every sweep's files are kept:
+            device_no_<n>.csv/.png          -- first sweep, normal gain (e.g. 3e4)
+            device_no_<n>_gain3e3.csv/.png  -- remeasured at 3e3
+            device_no_<n>_gain3e2.csv/.png  -- remeasured at 3e2 (if 3e3 also saturated)
+        and each sweep is recorded in <folder_path>/gain_log.csv.
+
+        gain_prompt: callable(action, device_no, current_gain, next_gain, peak_v) -> bool.
+            action == 'lower':   ask the user to switch the detector from current_gain to
+                                 next_gain. Return True once changed (remeasure), False
+                                 to skip remeasuring.
+            action == 'restore': ask the user to switch back from current_gain to
+                                 next_gain (the normal gain). Return value ignored.
+            None = unattended: saturation is detected and logged, but nothing is
+            remeasured and nobody is prompted.
+        gain_ladder: gains to step through, highest first. Default TF_GAIN_LADDER.
+            Assumes the detector is at gain_ladder[0] when this is called.
+        saturation_v: threshold (V) at/above which a sweep counts as saturated.
+            Default TF_SATURATION_V.
+
+        Returns {'measurements': [(gain, peak_v, saturated), ...],
+                 'final_gain': gain of the last sweep,
+                 'still_saturated': True if the last sweep is still saturated}.
+        """
+        gains = list(gain_ladder) if gain_ladder else list(self.TF_GAIN_LADDER)
+        sat_v = self.TF_SATURATION_V if saturation_v is None else saturation_v
+
+        measurements = []
+        idx = 0
+        suffix = ''
+        while True:
+            gain = gains[idx]
+            peak = self._measure_tf_once(tsl770, daq_factory, folder_path, device_no, suffix)
+            saturated = peak >= sat_v
+            measurements.append((gain, peak, saturated))
+            file_name = f"device_no_{device_no}{suffix}.csv"
+
+            if not saturated:
+                if idx > 0:
+                    print(f"{device_no}, TF remeasured at gain {self.gain_label(gain)} "
+                          f"-- OK (peak {peak:.3f} V)")
+                self._append_gain_log(folder_path, [device_no, self.gain_label(gain),
+                                                    f"{peak:.4f}", False, file_name, 'ok'])
+                break
+
+            print(f"{device_no}, TF SATURATED at gain {self.gain_label(gain)} (peak {peak:.3f} V)")
+
+            if idx + 1 >= len(gains):
+                note = 'still saturated at lowest gain in ladder'
+            elif gain_prompt is None:
+                note = 'saturated; unattended mode -- not remeasured'
+            elif not gain_prompt('lower', device_no, gain, gains[idx + 1], peak):
+                note = 'saturated; user skipped remeasure'
+            else:
+                note = f'saturated; remeasured at {self.gain_label(gains[idx + 1])}'
+
+            self._append_gain_log(folder_path, [device_no, self.gain_label(gain),
+                                                f"{peak:.4f}", True, file_name, note])
+            if not note.startswith('saturated; remeasured'):
+                print(f"{device_no}, {note}")
+                break
+
+            idx += 1
+            suffix = f"_gain{self.gain_label(gains[idx])}"
+
+        if idx > 0 and gain_prompt is not None:
+            gain_prompt('restore', device_no, gains[idx], gains[0], measurements[-1][1])
+
+        return {'measurements': measurements,
+                'final_gain': gains[idx],
+                'still_saturated': measurements[-1][2]}
 
     # ------------------------------------------------------------------
     # Per-waveguide auto-alignment
     # ------------------------------------------------------------------
-    def align_waveguide(self, device_no, z_trans_l, z_trans_r, threshold=0.02):
+    def align_waveguide(self, device_no, z_trans_l, z_trans_r, threshold=0.02,
+                        broad_raster_half_um=None, y_prescan_half_um=0,
+                        advance_on_fail=True):
         """
         Full auto-alignment sequence for a single waveguide:
+          0. (if y_prescan_half_um > 0) Vertical Y line scan, +/- y_prescan_half_um,
+             femto detector: 'r' fiber first, then 'l'. Each fiber moves to its
+             power-weighted Y centroid only if that scan's peak >= `threshold`
+             (otherwise it stays put, so a no-light scan can't drift it).
           1. Broad raster scan on 'r' fiber (femto detector). Bail out (and advance the
              chip) if the peak is below `threshold`.
           2. Broad raster scan on 'l' fiber.
@@ -814,34 +1073,76 @@ class WaveguideAlignmentController:
           4. Narrow Z-scan (x2) + XY raster scan on 'r' fiber (log detector).
           5. Compute insertion loss from the peak of the final raster.
 
+        broad_raster_half_um: half-width (+/- um) of the two broad raster scans in steps
+        1-2. None = original RASTER_BROAD_UM (full width 20 = +/-10 um).
+        y_prescan_half_um: half-width (+/- um) of the step-0 vertical Y line scan
+        (y_scan_verbose's y_range is a true half-width). 0 = skip step 0.
+        Any raster-fit failure (any of the 4 fits) skips the device: il = -100 is
+        recorded and the chip moves to the next waveguide -- see skip_device below.
+        advance_on_fail: if False, a failed/no-signal device does NOT move the chip
+        (run_all_waveguides passes False for the last device of the run).
+
         Returns a dict: {device_no, il, z_trans_l, z_trans_r, aligned}.
         `aligned` is False if the sequence bailed out early (no/insufficient signal, or a
         fit failure) -- in that case the chip has already been advanced to the next
         waveguide via prep_next_waveguide, so the caller should NOT advance it again.
         """
+        broad_width = (self.RASTER_BROAD_UM if broad_raster_half_um is None
+                       else 2 * broad_raster_half_um)  # raster_scan takes FULL width
+
         # --- Broad scan, femto detector ---
         self.switch_route('1', '1')
         self.set_channel('ai0')
 
-        stage = 'r'
-        raster_data = self.raster_scan(stage, self.RASTER_BROAD_UM)
-        if np.max(raster_data[:, 2]) < threshold:
-            device_no, il = self.prep_next_waveguide(device_no)
-            return {'device_no': device_no, 'il': il, 'z_trans_l': z_trans_l,
+        # --- Step 0: vertical Y line scan (output fiber first, then input) ---
+        if y_prescan_half_um and y_prescan_half_um > 0:
+            for stage in ('r', 'l'):
+                yscan = self.y_scan_verbose(stage, y_prescan_half_um)
+                peak = float(np.max(yscan['Py_tun'])) if len(yscan['Py_tun']) else 0.0
+                if peak >= threshold:
+                    self.stg.move_relative(stage, 'Y', yscan['y_opt'], wait=True)
+                else:
+                    print(f"Device {device_no}: Y pre-scan on '{stage}' peak {peak:.4f} V "
+                          f"< threshold {threshold} -- not moving this fiber in Y.")
+
+        def skip_device(reason):
+            # Failed/no-signal device: log it, record il = -100, move the chip to the
+            # next waveguide (unless advance_on_fail is False, e.g. last device of a run).
+            moving = advance_on_fail and device_no < self.layout.num_devices
+            print(f"Waveguide {device_no} [{self.layout.describe(device_no)}]: {reason} "
+                  f"-- {'skipping to next waveguide' if moving else 'skipped (last device, chip not moved)'}.")
+            dn, il = self.prep_next_waveguide(device_no, advance=advance_on_fail)
+            return {'device_no': dn, 'il': il, 'z_trans_l': z_trans_l,
                     'z_trans_r': z_trans_r, 'aligned': False}
-        x0, y0 = self.raster_fit(raster_data)
+
+        def fit_or_none(raster_data, label):
+            # Any raster-fit failure -- curve_fit not converging (RuntimeError), bad
+            # data (ValueError/TypeError), or a rejected/NaN centre (raise_on_reject)
+            # -- returns None so the caller skips this waveguide.
+            try:
+                return self.raster_fit(raster_data, raise_on_reject=True)
+            except self.RASTER_FIT_ERRORS as e:
+                print(f"Waveguide {device_no}: {label} raster fit failed: {e}")
+                return None
+
+        stage = 'r'
+        raster_data = self.raster_scan(stage, broad_width)
+        if np.max(raster_data[:, 2]) < threshold:
+            return skip_device(f"broad raster peak {np.max(raster_data[:, 2]):.4f} V "
+                               f"< threshold {threshold}")
+        fit = fit_or_none(raster_data, "broad 'r'")
+        if fit is None:
+            return skip_device("broad 'r' raster fit failed")
+        x0, y0 = fit
         self.stg.move_relative(stage, 'X', x0, wait=True)
         self.stg.move_relative(stage, 'Y', y0, wait=True)
 
         stage = 'l'
-        raster_data = self.raster_scan(stage, self.RASTER_BROAD_UM)
-        try:
-            x0, y0 = self.raster_fit(raster_data)
-        except RuntimeError as e:
-            print(f"Waveguide {device_no} failed to fit: {e}")
-            device_no, il = self.prep_next_waveguide(device_no)
-            return {'device_no': device_no, 'il': il, 'z_trans_l': z_trans_l,
-                    'z_trans_r': z_trans_r, 'aligned': False}
+        raster_data = self.raster_scan(stage, broad_width)
+        fit = fit_or_none(raster_data, "broad 'l'")
+        if fit is None:
+            return skip_device("broad 'l' raster fit failed")
+        x0, y0 = fit
         self.stg.move_relative(stage, 'X', x0, wait=True)
         self.stg.move_relative(stage, 'Y', y0, wait=True)
 
@@ -861,13 +1162,10 @@ class WaveguideAlignmentController:
                     z_trans_r = z_trans
 
             raster_data = self.raster_scan(stage, self.RASTER_NARROW_UM)
-            try:
-                x0, y0 = self.raster_fit(raster_data)
-            except RuntimeError as e:
-                print(f"Waveguide {device_no} failed to fit: {e}")
-                device_no, il = self.prep_next_waveguide(device_no)
-                return {'device_no': device_no, 'il': il, 'z_trans_l': z_trans_l,
-                        'z_trans_r': z_trans_r, 'aligned': False}
+            fit = fit_or_none(raster_data, f"narrow '{stage}'")
+            if fit is None:
+                return skip_device(f"narrow '{stage}' raster fit failed")
+            x0, y0 = fit
             self.stg.move_relative(stage, 'X', x0)
             self.stg.move_relative(stage, 'Y', y0)
 
@@ -885,7 +1183,9 @@ class WaveguideAlignmentController:
                             z_trans_l=2, z_trans_r=2, threshold=0.02,
                             measure_transfer_function=True,
                             tsl770=None, daq_factory=None, folder_path=None,
-                            wavelength=1560e-9, stop_check=None):
+                            wavelength=1560e-9, stop_check=None,
+                            gain_check=False, gain_prompt=None, gain_ladder=None,
+                            saturation_v=None, broad_raster_half_um=4, y_prescan_half_um=10):
         """
         Step through every waveguide from first_device_no to last_device_no (inclusive):
         auto-align (align_waveguide), append insertion loss to file_path (CSV), optionally
@@ -904,6 +1204,22 @@ class WaveguideAlignmentController:
                         transfer function, retraction), rather than aborting mid-
                         alignment. Lets a caller (e.g. a GUI "Stop" button) request a
                         graceful stop without raising an exception.
+            gain_check: if True, each transfer function goes through
+                        measure_transfer_function_with_gain_check (NewFocus 2051
+                        saturation check on ai4, remeasure at lower gain). Default
+                        False = original behavior, a single sweep per device.
+            gain_prompt: passed through to measure_transfer_function_with_gain_check.
+                        None with gain_check=True = unattended: saturation is logged
+                        to gain_log.csv but not remeasured.
+            gain_ladder, saturation_v: passed through as well (None = class defaults).
+            broad_raster_half_um: half-width (+/- um) of align_waveguide's broad raster
+                        scans. Default 4 (+/-4 um) -- the SCG TFLN 2026 waveguides are
+                        only 5-7 um apart (5, 7, 5, 7, 5). Pass None for the original +/-10 um.
+            y_prescan_half_um: half-width (+/- um) of the vertical Y line scan run on
+                        both fibers before any raster (align_waveguide step 0).
+                        Default 10 (+/-10 um); 0 = off.
+            Chip stepping between devices follows self.layout (see ChipLayout). The
+            chip is NOT advanced after last_device_no -- the stage stays on it.
         """
         if measure_transfer_function and (tsl770 is None or daq_factory is None or folder_path is None):
             raise ValueError("tsl770, daq_factory, and folder_path are required when "
@@ -917,7 +1233,11 @@ class WaveguideAlignmentController:
                     print(f"Stop requested -- halting before device {device_no}.")
                     break
 
-                result = self.align_waveguide(device_no, z_trans_l, z_trans_r, threshold=threshold)
+                is_last = device_no >= last_device_no
+                result = self.align_waveguide(device_no, z_trans_l, z_trans_r, threshold=threshold,
+                                              broad_raster_half_um=broad_raster_half_um,
+                                              y_prescan_half_um=y_prescan_half_um,
+                                              advance_on_fail=not is_last)
                 device_no = result['device_no']
                 il = result['il']
                 z_trans_l = result['z_trans_l']
@@ -925,22 +1245,30 @@ class WaveguideAlignmentController:
 
                 writer.writerow([device_no, il])
                 f.flush()
-                print(f"{device_no}, Insertion loss- {il}")
+                print(f"{device_no} [{self.layout.describe(device_no)}], Insertion loss- {il}")
 
                 if not result['aligned']:
-                    # Chip was already advanced inside prep_next_waveguide().
+                    # Chip was already advanced inside prep_next_waveguide()
+                    # (or deliberately left in place if this was the last device).
                     continue
 
                 if measure_transfer_function:
                     self.switch_route('1', '3')
                     time.sleep(0.1)  # time for the switch
-                    daq = daq_factory()
-                    daq.ai_task = nidaqmx.Task()
-                    daq.ai_task.ai_channels.add_ai_voltage_chan("Dev2/ai5, Dev2/ai4, Dev2/ai0")
+                    if gain_check:
+                        self.measure_transfer_function_with_gain_check(
+                            tsl770, daq_factory, folder_path, device_no,
+                            gain_prompt=gain_prompt, gain_ladder=gain_ladder,
+                            saturation_v=saturation_v,
+                        )
+                    else:
+                        daq = daq_factory()
+                        daq.ai_task = nidaqmx.Task()
+                        daq.ai_task.ai_channels.add_ai_voltage_chan("Dev2/ai5, Dev2/ai4, Dev2/ai0")
 
-                    self.measure_transfer_function(tsl770, daq, folder_path, device_no)
+                        self.measure_transfer_function(tsl770, daq, folder_path, device_no)
 
-                    daq.close()
+                        daq.close()
                     tsl770.wavelength(wavelength)
                     time.sleep(0.5)
 
@@ -952,6 +1280,7 @@ class WaveguideAlignmentController:
                 self.stg.move_relative('l', 'Z', -self.Z_RETRACT_AFTER_ALIGNMENT_UM, wait=True)
                 self.stg.move_relative('r', 'Z', -self.Z_RETRACT_AFTER_ALIGNMENT_UM, wait=True)
 
-                self.advance_chip(device_no)
+                if not is_last:
+                    self.advance_chip(device_no)
 
         return z_trans_l, z_trans_r

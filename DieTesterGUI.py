@@ -45,6 +45,13 @@ source files:
     class (no wrapper) is passed straight through.
 Tab 6's "Run All Waveguides" is now fully wired, not a placeholder.
 
+Tab 6 also has a transfer-function detector gain check (NewFocus 2051 on ai4):
+if a sweep saturates (>= threshold, default 4.95 V) the user is prompted to step
+the gain down (3e4 -> 3e3 -> ...) and the sweep is repeated, then prompted to
+restore the normal gain. All sweeps are kept (device_no_<n>.csv,
+device_no_<n>_gain3e3.csv, ...) and logged to gain_log.csv. 'Unattended mode'
+skips the prompts and only logs saturation.
+
 One thing worth flagging, found while wiring this up (in YOUR NIDAQ.py, not this
 file): USB6363.close() checks for self.device/self.rm, neither of which the class
 ever sets -- so it's a silent no-op and never actually calls self.ai_task.close().
@@ -79,7 +86,7 @@ from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 # --- Project modules (same ones main_v5.ipynb imports) ---
 from src.DieTesterInstrument import DieTesterStage
 from src.FirstLightController import FirstLightController
-from src.AutoAlignController import WaveguideAlignmentController
+from src.AutoAlignController import WaveguideAlignmentController, CHIP_LAYOUTS, DEFAULT_CHIP_LAYOUT
 from src.ChipAlignmentController import ChipAlignmentController
 from src.SoftwareFence import SoftwareFence
 from src.NIDAQPowermeter import PowermeterSystem
@@ -495,6 +502,14 @@ class DieTesterGUI(QtWidgets.QMainWindow):
         self.daq_device_edit = QtWidgets.QLineEdit("Dev1")
         form.addRow("DAQ device name:", self.daq_device_edit)
 
+        # Chip layout: decides every chip-stage move between device numbers (Move to
+        # Waveguide #, Run All Waveguides) -- see ChipLayout in AutoAlignController.
+        self.chip_layout_combo = QtWidgets.QComboBox()
+        self.chip_layout_combo.addItems(list(CHIP_LAYOUTS.keys()))
+        self.chip_layout_combo.setCurrentText(DEFAULT_CHIP_LAYOUT)
+        self.chip_layout_combo.currentTextChanged.connect(self._on_layout_changed)
+        form.addRow("Chip layout:", self.chip_layout_combo)
+
         # inp_pow is computed from a lookup-table CSV in main_v5, not typed in by
         # hand: tap_data = np.loadtxt(csv, delimiter=',', skiprows=1); find the row
         # whose wavelength column is closest to the target wavelength, +5 rows "to
@@ -678,7 +693,8 @@ class DieTesterGUI(QtWidgets.QMainWindow):
 
         try:
             self.aligner = WaveguideAlignmentController(
-                self.stg, self.switch, device_name=device_name, sample_rate=5e3, inp_pow=inp_pow
+                self.stg, self.switch, device_name=device_name, sample_rate=5e3, inp_pow=inp_pow,
+                layout=self._current_layout(),
             )
             if self.cap is not None:
                 self.chip_ctrl = ChipAlignmentController(self.stg, self.cap)
@@ -687,6 +703,24 @@ class DieTesterGUI(QtWidgets.QMainWindow):
             self.statusBar().showMessage("Aligner / chip-alignment / fence ready.")
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, "Error", str(e))
+
+    def _current_layout(self):
+        return CHIP_LAYOUTS[self.chip_layout_combo.currentText()]
+
+    def _on_layout_changed(self, name):
+        """Propagate a new chip layout to the aligner and every layout-dependent widget."""
+        layout = CHIP_LAYOUTS[name]
+        if self.aligner is not None:
+            self.aligner.layout = layout
+        if hasattr(self, 'last_device_edit'):
+            self.last_device_edit.setText(str(layout.num_devices))
+        if hasattr(self, 'broad_raster_edit'):
+            self.broad_raster_edit.setText(f"{layout.broad_raster_half_um:g}")
+        if hasattr(self, 'chip_step_combo'):
+            self._populate_chip_steps(layout)
+        for update in getattr(self, '_device_label_updaters', []):
+            update()
+        self.statusBar().showMessage(f"Chip layout: {name}")
 
     # =====================================================================
     # TAB 2 -- Chip Alignment
@@ -955,16 +989,16 @@ class DieTesterGUI(QtWidgets.QMainWindow):
 
     def _build_chip_panel(self):
         """
-        Chip ('m') panel: fixed 8/254 um waveguide-pitch options (matching
-        prep_next_waveguide/advance_chip in AutoAlignController), plus a Custom
-        option with its own distance field. Direction (+/-) is separate.
+        Chip ('m') panel: the step options are the current chip layout's
+        device-to-device steps plus its set pitch (SCG TFLN 2026: 5, 7, 225, 254;
+        previous chip: 8, 246, 254), plus a Custom option with its own distance
+        field. Direction (+/-) is separate.
         """
         box = QtWidgets.QGroupBox("Chip ('m')")
         layout = QtWidgets.QVBoxLayout(box)
 
         step_row = QtWidgets.QHBoxLayout()
         self.chip_step_combo = QtWidgets.QComboBox()
-        self.chip_step_combo.addItems(['8', '254', 'Custom'])
         step_row.addWidget(QtWidgets.QLabel("Step (um):"))
         step_row.addWidget(self.chip_step_combo)
         layout.addLayout(step_row)
@@ -979,6 +1013,7 @@ class DieTesterGUI(QtWidgets.QMainWindow):
         def on_step_changed(text):
             self.chip_custom_edit.setEnabled(text == 'Custom')
         self.chip_step_combo.currentTextChanged.connect(on_step_changed)
+        self._populate_chip_steps(self._current_layout())
 
         dir_row = QtWidgets.QHBoxLayout()
         self.chip_dir_combo = QtWidgets.QComboBox()
@@ -1049,31 +1084,24 @@ class DieTesterGUI(QtWidgets.QMainWindow):
 
         self._run_async(fn, on_ok=on_ok, busy_message=f"{label}: moving chip by {distance:+g} um...")
 
-    @staticmethod
-    def compute_waveguide_distance(current_no, target_no):
+    def _populate_chip_steps(self, layout):
+        self.chip_step_combo.blockSignals(True)
+        self.chip_step_combo.clear()
+        self.chip_step_combo.addItems([f"{d:g}" for d in layout.step_distances()] + ['Custom'])
+        self.chip_step_combo.blockSignals(False)
+        self.chip_custom_edit.setEnabled(False)
+
+    def compute_waveguide_distance(self, current_no, target_no):
         """
-        Chip-stage translation (um) to move from device `current_no` to device
-        `target_no`.
+        Chip-stage translation (um) from device `current_no` to `target_no`, using
+        the chip layout selected in Tab 1 (ChipLayout.move_distance): computed from
+        each device's absolute position, so any current/target pair is exact.
 
-        Layout: odd devices (1, 3, 5, ...) are spaced 254 um apart, even
-        devices (2, 4, 6, ...) are spaced 254 um apart, and a device is only
-        8 um from its immediate odd/even neighbor (e.g. 1<->2, 3<->4). So a
-        move of N devices covers N//2 full 254 um steps, plus one extra 8 um
-        step if N is odd (i.e. if current and target have different parity).
-
-        Sign convention: moving to a HIGHER device number is a NEGATIVE stage
-        translation, moving to a LOWER device number is POSITIVE -- e.g.
-        waveguide 1 -> 4 is negative, 4 -> 1 is positive (same magnitude,
-        opposite sign, as it must be).
-
-        Example: current=1, target=10 -> magnitude (10-1)//2*254 + 8 = 1024 um,
-        signed -1024 (target > current).
+        SCG TFLN 2026: position(n) = 254*((n-1)//6) + [0, 5, 12, 17, 24, 29][(n-1)%6].
+        Moving to a HIGHER device number is a NEGATIVE stage move, e.g. 1 -> 13
+        (T01 bottom -> P01 bottom) = -508 um, 1 -> 210 = -8665 um.
         """
-        diff = target_no - current_no
-        steps_254 = abs(diff) // 2
-        extra_8 = 8 if abs(diff) % 2 == 1 else 0
-        magnitude = steps_254 * 254 + extra_8
-        return -magnitude if diff >= 0 else magnitude
+        return self._current_layout().move_distance(current_no, target_no)
 
     def _build_waveguide_move_box(self, current_attr='wvg_current_edit', target_attr='wvg_target_edit'):
         """
@@ -1094,6 +1122,29 @@ class DieTesterGUI(QtWidgets.QMainWindow):
         form.addRow("Current device #:", current_edit)
         form.addRow("Move to device #:", target_edit)
         layout.addLayout(form)
+
+        info_label = QtWidgets.QLabel("")
+        info_label.setWordWrap(True)
+        layout.addWidget(info_label)
+
+        def update_info():
+            lay = self._current_layout()
+            try:
+                c, t = int(current_edit.text()), int(target_edit.text())
+            except ValueError:
+                info_label.setText("Enter integer device numbers.")
+                return
+            if not (1 <= c <= lay.num_devices and 1 <= t <= lay.num_devices):
+                info_label.setText(f"Device numbers must be 1-{lay.num_devices} for this layout.")
+                return
+            info_label.setText(f"Now: {c} = {lay.describe(c)}\n"
+                               f"Target: {t} = {lay.describe(t)}\n"
+                               f"Chip move: {lay.move_distance(c, t):+g} um")
+
+        current_edit.textChanged.connect(lambda _: update_info())
+        target_edit.textChanged.connect(lambda _: update_info())
+        self._device_label_updaters = getattr(self, '_device_label_updaters', []) + [update_info]
+        update_info()
         move_btn = QtWidgets.QPushButton("Move to Device")
         move_btn.clicked.connect(
             lambda _, ce=current_edit, te=target_edit: self._on_move_to_waveguide(ce, te)
@@ -1110,6 +1161,11 @@ class DieTesterGUI(QtWidgets.QMainWindow):
             target_no = int(target_edit.text())
         except ValueError:
             QtWidgets.QMessageBox.warning(self, "Invalid input", "Device numbers must be integers.")
+            return
+        n_max = self._current_layout().num_devices
+        if not (1 <= current_no <= n_max and 1 <= target_no <= n_max):
+            QtWidgets.QMessageBox.warning(self, "Invalid input",
+                                           f"Device numbers must be 1-{n_max} for this chip layout.")
             return
 
         distance = self.compute_waveguide_distance(current_no, target_no)
@@ -1592,7 +1648,7 @@ class DieTesterGUI(QtWidgets.QMainWindow):
         route_combo = QtWidgets.QComboBox()
         route_combo.addItems(['1', '2', '3'])
         channel_combo = QtWidgets.QComboBox()
-        channel_combo.addItems(['ai0', 'ai1', 'ai2'])
+        channel_combo.addItems(['ai0', 'ai1', 'ai2', 'ai4'])  # ai4 = NewFocus 2051 input
         setattr(self, route_attr, route_combo)
         setattr(self, channel_attr, channel_combo)
 
@@ -1901,11 +1957,13 @@ class DieTesterGUI(QtWidgets.QMainWindow):
         layout.addWidget(self._build_waveguide_move_box('wvg_current_edit_run', 'wvg_target_edit_run'))
         layout.addWidget(self._build_z_fence_box())
 
+        layout.addWidget(self._build_gain_check_box())
+
         run_box = QtWidgets.QGroupBox("Run Coupling Optimization")
         run_form = QtWidgets.QFormLayout(run_box)
         self.device_no_edit = QtWidgets.QLineEdit("1")
         self.first_device_edit = QtWidgets.QLineEdit("1")
-        self.last_device_edit = QtWidgets.QLineEdit("66")
+        self.last_device_edit = QtWidgets.QLineEdit(str(self._current_layout().num_devices))
         self.threshold_edit = QtWidgets.QLineEdit("0.02")
         self.z_trans_l_edit = QtWidgets.QLineEdit("2")
         self.z_trans_r_edit = QtWidgets.QLineEdit("2")
@@ -1915,6 +1973,15 @@ class DieTesterGUI(QtWidgets.QMainWindow):
         run_form.addRow("Signal threshold:", self.threshold_edit)
         run_form.addRow("z_trans_l start:", self.z_trans_l_edit)
         run_form.addRow("z_trans_r start:", self.z_trans_r_edit)
+        # Half-width of align_waveguide's broad raster scans (the two femto-detector
+        # scans). Default from the chip layout: +/-4 um for SCG TFLN 2026, whose
+        # waveguides are only 5-7 um apart; +/-10 um = the original setting.
+        self.broad_raster_edit = QtWidgets.QLineEdit(f"{self._current_layout().broad_raster_half_um:g}")
+        run_form.addRow("Broad raster half-width (\u00b1 um):", self.broad_raster_edit)
+        # Vertical Y line scan on 'r' then 'l' (femto detector) before any raster;
+        # each fiber moves to its Y centroid if the peak clears the signal threshold.
+        self.y_prescan_edit = QtWidgets.QLineEdit("10")
+        run_form.addRow("Y pre-scan half-width (\u00b1 um, 0 = off):", self.y_prescan_edit)
 
         single_btn = QtWidgets.QPushButton("Run Current Waveguide")
         single_btn.clicked.connect(self._on_run_single_waveguide)
@@ -1941,6 +2008,108 @@ class DieTesterGUI(QtWidgets.QMainWindow):
         layout.addWidget(self.run_output)
 
         return w
+
+    def _build_gain_check_box(self):
+        """
+        Settings for the transfer-function detector saturation check (NewFocus 2051
+        on ai4). Used by both 'Run All Waveguides' and 'Transfer Function for
+        Current Waveguide'. See
+        WaveguideAlignmentController.measure_transfer_function_with_gain_check.
+        """
+        WAC = WaveguideAlignmentController
+        box = QtWidgets.QGroupBox("Transfer-Function Detector Gain Check (NewFocus 2051 on ai4)")
+        form = QtWidgets.QFormLayout(box)
+
+        self.gain_check_checkbox = QtWidgets.QCheckBox(
+            "Check for detector saturation after each transfer-function sweep")
+        self.gain_check_checkbox.setChecked(True)
+        form.addRow(self.gain_check_checkbox)
+
+        self.gain_unattended_checkbox = QtWidgets.QCheckBox(
+            "Unattended mode: skip prompts, just log saturation to gain_log.csv (no remeasure)")
+        self.gain_unattended_checkbox.setChecked(False)
+        form.addRow(self.gain_unattended_checkbox)
+
+        self.gain_sat_edit = QtWidgets.QLineEdit(f"{WAC.TF_SATURATION_V:g}")
+        form.addRow("Saturation threshold (V):", self.gain_sat_edit)
+
+        self.gain_ladder_edit = QtWidgets.QLineEdit(
+            ", ".join(WAC.gain_label(g) for g in WAC.TF_GAIN_LADDER))
+        form.addRow("Gain ladder (normal gain first):", self.gain_ladder_edit)
+
+        def on_toggled(checked):
+            for wdg in (self.gain_unattended_checkbox, self.gain_sat_edit, self.gain_ladder_edit):
+                wdg.setEnabled(checked)
+        self.gain_check_checkbox.toggled.connect(on_toggled)
+
+        return box
+
+    def _read_gain_check_settings(self):
+        """Read the gain-check box on the GUI thread; returns a dict, or None if invalid."""
+        enabled = self.gain_check_checkbox.isChecked()
+        unattended = self.gain_unattended_checkbox.isChecked()
+        try:
+            saturation_v = float(self.gain_sat_edit.text())
+            ladder = [float(x) for x in self.gain_ladder_edit.text().replace(';', ',').split(',')
+                      if x.strip()]
+        except ValueError:
+            QtWidgets.QMessageBox.warning(self, "Invalid input",
+                                           "Saturation threshold and gain ladder must be numbers.")
+            return None
+        if enabled and (not ladder or any(b >= a for a, b in zip(ladder, ladder[1:]))):
+            QtWidgets.QMessageBox.warning(
+                self, "Invalid gain ladder",
+                "Gain ladder must be a comma-separated list, highest (normal) gain first, "
+                "e.g. 3e4, 3e3, 3e2.")
+            return None
+        return {
+            'enabled': enabled,
+            'saturation_v': saturation_v,
+            'ladder': ladder,
+            # None = unattended: detect + log saturation, never prompt or remeasure.
+            'prompt': None if unattended else self._gain_prompt_from_worker,
+        }
+
+    def _gain_prompt_from_worker(self, action, device_no, current_gain, next_gain, peak_v):
+        """
+        gain_prompt callback for measure_transfer_function_with_gain_check. Called on
+        the Worker thread; shows the dialog on the GUI thread via
+        BlockingQueuedConnection (same mechanism as the angle-calibration refocus
+        prompt), so the measurement waits -- fibers untouched -- until the user answers.
+        """
+        self._gain_prompt_args = (action, device_no, current_gain, next_gain, peak_v)
+        self._gain_prompt_result = False
+        QtCore.QMetaObject.invokeMethod(self, "_gain_prompt_blocking",
+                                        QtCore.Qt.BlockingQueuedConnection)
+        return self._gain_prompt_result
+
+    @QtCore.pyqtSlot()
+    def _gain_prompt_blocking(self):
+        action, device_no, current_gain, next_gain, peak_v = self._gain_prompt_args
+        lbl = WaveguideAlignmentController.gain_label
+        if action == 'lower':
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Warning)
+            box.setWindowTitle("Detector saturated -- change gain")
+            box.setText(
+                f"Device {device_no}: the transfer function saturated the NewFocus 2051 at "
+                f"gain {lbl(current_gain)} (peak {peak_v:.3f} V).\n\n"
+                f"Set the detector gain to {lbl(next_gain)}, then click "
+                f"'Gain changed to {lbl(next_gain)}' to remeasure."
+            )
+            remeasure_btn = box.addButton(f"Gain changed to {lbl(next_gain)} -- remeasure",
+                                          QtWidgets.QMessageBox.AcceptRole)
+            box.addButton("Skip remeasure", QtWidgets.QMessageBox.RejectRole)
+            box.exec_()
+            self._gain_prompt_result = (box.clickedButton() is remeasure_btn)
+        else:  # 'restore'
+            QtWidgets.QMessageBox.information(
+                self, "Restore detector gain",
+                f"Device {device_no}: remeasurement finished (last sweep at gain "
+                f"{lbl(current_gain)}, peak {peak_v:.3f} V).\n\n"
+                f"Set the NewFocus 2051 gain BACK to {lbl(next_gain)}, then click OK to continue."
+            )
+            self._gain_prompt_result = True
 
     def _on_browse_folder(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Select base folder")
@@ -1974,6 +2143,8 @@ class DieTesterGUI(QtWidgets.QMainWindow):
             threshold = float(self.threshold_edit.text())
             z_trans_l = float(self.z_trans_l_edit.text())
             z_trans_r = float(self.z_trans_r_edit.text())
+            broad_raster_half_um = float(self.broad_raster_edit.text())
+            y_prescan_half_um = float(self.y_prescan_edit.text())
         except ValueError:
             QtWidgets.QMessageBox.warning(self, "Invalid input", "Check the numeric fields.")
             return
@@ -1985,7 +2156,9 @@ class DieTesterGUI(QtWidgets.QMainWindow):
             # align_waveguide prints progress/failure messages internally (e.g. on a
             # failed fit) -- capture those live instead of losing them to console.
             with contextlib.redirect_stdout(capture):
-                return self.aligner.align_waveguide(device_no, z_trans_l, z_trans_r, threshold=threshold)
+                return self.aligner.align_waveguide(device_no, z_trans_l, z_trans_r, threshold=threshold,
+                                                    broad_raster_half_um=broad_raster_half_um,
+                                                    y_prescan_half_um=y_prescan_half_um)
 
         def on_ok(result):
             self.run_output.append(f"{result['device_no']}, Insertion loss- {result['il']}")
@@ -2014,18 +2187,33 @@ class DieTesterGUI(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "Invalid input", "Device number must be an integer.")
             return
 
+        gain_cfg = self._read_gain_check_settings()
+        if gain_cfg is None:
+            return
+
+        capture = _PrintCapture()
+        capture.text_written.connect(self.run_output.insertPlainText)
+
         def fn():
-            self.aligner.switch_route('1', '3')
-            time.sleep(0.1)  # time for the switch
-            daq = USB6363()
-            daq.ai_task = nidaqmx.Task()
-            daq.ai_task.ai_channels.add_ai_voltage_chan("Dev2/ai5, Dev2/ai4, Dev2/ai0")
+            with contextlib.redirect_stdout(capture):
+                self.aligner.switch_route('1', '3')
+                time.sleep(0.1)  # time for the switch
+                if gain_cfg['enabled']:
+                    self.aligner.measure_transfer_function_with_gain_check(
+                        self.tsl, USB6363, self.folder_path, device_no,
+                        gain_prompt=gain_cfg['prompt'], gain_ladder=gain_cfg['ladder'],
+                        saturation_v=gain_cfg['saturation_v'],
+                    )
+                else:
+                    daq = USB6363()
+                    daq.ai_task = nidaqmx.Task()
+                    daq.ai_task.ai_channels.add_ai_voltage_chan("Dev2/ai5, Dev2/ai4, Dev2/ai0")
 
-            self.aligner.measure_transfer_function(self.tsl, daq, self.folder_path, device_no)
+                    self.aligner.measure_transfer_function(self.tsl, daq, self.folder_path, device_no)
 
-            daq.close()
-            self.tsl.wavelength(1560e-9)
-            time.sleep(0.5)
+                    daq.close()
+                self.tsl.wavelength(1560e-9)
+                time.sleep(0.5)
 
         def on_ok(_):
             self.run_output.append(
@@ -2051,6 +2239,8 @@ class DieTesterGUI(QtWidgets.QMainWindow):
             threshold = float(self.threshold_edit.text())
             z_trans_l = float(self.z_trans_l_edit.text())
             z_trans_r = float(self.z_trans_r_edit.text())
+            broad_raster_half_um = float(self.broad_raster_edit.text())
+            y_prescan_half_um = float(self.y_prescan_edit.text())
         except ValueError:
             QtWidgets.QMessageBox.warning(self, "Invalid input", "Check the numeric fields.")
             return
@@ -2060,6 +2250,10 @@ class DieTesterGUI(QtWidgets.QMainWindow):
         # would have set up), so the bare class is exactly the zero-arg callable
         # daq_factory needs -- no wrapper required.
         daq_factory = USB6363
+
+        gain_cfg = self._read_gain_check_settings()
+        if gain_cfg is None:
+            return
 
         capture = _PrintCapture()
         capture.text_written.connect(self.run_output.insertPlainText)
@@ -2078,6 +2272,10 @@ class DieTesterGUI(QtWidgets.QMainWindow):
                     measure_transfer_function=True, tsl770=self.tsl,
                     daq_factory=daq_factory, folder_path=self.folder_path,
                     stop_check=lambda: self._stop_all_waveguides_requested,
+                    gain_check=gain_cfg['enabled'], gain_prompt=gain_cfg['prompt'],
+                    gain_ladder=gain_cfg['ladder'], saturation_v=gain_cfg['saturation_v'],
+                    broad_raster_half_um=broad_raster_half_um,
+                    y_prescan_half_um=y_prescan_half_um,
                 )
 
         def on_ok(result):
